@@ -130,3 +130,33 @@ def test_handler_skips_nearby_when_snapshot_fresh():
     nearby_calls = [c for c in put_calls
                     if c[1].get('Item', {}).get('stations_json') is not None]
     assert len(nearby_calls) == 0
+
+
+def _resp(status, body=None, headers=None):
+    r = MagicMock()
+    r.status_code, r.ok, r.headers = status, status < 400, headers or {}
+    r.json.return_value = body
+    return r
+
+
+def test_fetch_reading_waits_and_retries_a_429():
+    # Ambient allows one call a second per API key and the CWOP forwarder shares it: 51 of 769
+    # polls failed with 429 over Nov 5-7 2026.
+    with patch('wx_poller.handler.requests') as mock_requests, patch('wx_poller.handler.time.sleep') as sleep:
+        mock_requests.get.side_effect = [_resp(429), _resp(429, headers={"Retry-After": "2"}),
+                                         _resp(200, [{"tempf": 50.0}])]
+        result = fetch_reading("AABBCC", "secret-api-key", "secret-app-key")
+    assert result == {"tempf": 50.0}
+    assert mock_requests.get.call_count == 3
+    assert [c.args[0] for c in sleep.call_args_list] == [1.5, 2.0]
+
+
+def test_fetch_reading_error_never_names_the_keys():
+    with patch('wx_poller.handler.requests') as mock_requests, patch('wx_poller.handler.time.sleep'):
+        mock_requests.get.return_value = _resp(429)
+        try:
+            fetch_reading("AABBCC", "secret-api-key", "secret-app-key")
+        except Exception as e:
+            assert "429" in str(e) and "secret" not in str(e)
+        else:
+            raise AssertionError("expected an error after the last retry")

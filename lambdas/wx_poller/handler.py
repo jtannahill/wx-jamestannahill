@@ -89,15 +89,33 @@ def handler(event, context):
     print(f"Wrote reading for {mac} at {now.isoformat()}{flag_str}{uhi_str}")
 
 
+AMBIENT_RETRIES = 3
+
+
 def fetch_reading(mac: str, api_key: str, application_key: str) -> dict | None:
-    resp = requests.get(
-        f"https://api.ambientweather.net/v1/devices/{mac}",
-        params={'apiKey': api_key, 'applicationKey': application_key, 'limit': 1},
-        timeout=10,
-    )
-    resp.raise_for_status()
+    """Latest reading. Ambient allows one call a second per API key and the CWOP forwarder uses the
+    same key, so a 429 waits and tries again rather than losing the poll."""
+    for attempt in range(AMBIENT_RETRIES + 1):
+        resp = requests.get(
+            f"https://api.ambientweather.net/v1/devices/{mac}",
+            params={'apiKey': api_key, 'applicationKey': application_key, 'limit': 1},
+            timeout=10,
+        )
+        if resp.status_code != 429 or attempt == AMBIENT_RETRIES:
+            break
+        time.sleep(_retry_wait(resp, attempt))
+    if not resp.ok:
+        # Not raise_for_status: its message is the request URL, keys included, and it lands in the logs.
+        raise RuntimeError(f"Ambient API HTTP {resp.status_code} for device {mac}")
     readings = resp.json()
     return readings[0] if readings else None
+
+
+def _retry_wait(resp, attempt: int) -> float:
+    try:
+        return min(float(resp.headers.get('Retry-After')), 5.0)
+    except (TypeError, ValueError):
+        return 1.5 * (attempt + 1)
 
 
 def compute_month_hour(dt: datetime) -> str:

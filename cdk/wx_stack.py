@@ -69,8 +69,11 @@ class WxStack(Stack):
         )
 
         # --- Lambda factory (closure over self) ---
-        def make_lambda(fn_id, handler_module, memory=128, timeout=30, extra_env=None):
+        def make_lambda(fn_id, handler_module, memory=128, timeout=30, extra_env=None, extra_packages=()):
+            # The zip holds shared/ and the function's own folder; extra_packages adds other
+            # lambdas/ folders it imports (tests/test_lambda_packaging.py checks every function).
             pkg = handler_module.split('.')[0]
+            folders = " ".join(["shared", pkg, *extra_packages])
             env = {
                 "READINGS_TABLE": self.readings_table.table_name,
                 "STATS_TABLE": self.stats_table.table_name,
@@ -90,7 +93,7 @@ class WxStack(Stack):
                             "bash", "-c",
                             f"pip install -r {pkg}/requirements.txt "
                             f"-t /asset-output --platform manylinux2014_aarch64 --only-binary=:all: && "
-                            f"cp -r shared {pkg} /asset-output/"
+                            f"cp -r {folders} /asset-output/"
                         ]
                     )
                 ),
@@ -351,7 +354,7 @@ class WxStack(Stack):
         # --- Updater lambda (nightly 06:00 UTC) ---
         self.climate_updater_fn = make_lambda(
             "WxClimateUpdater", "wx_climate_updater.handler",
-            memory=512, timeout=120,
+            memory=512, timeout=120, extra_packages=("wx_climate_bootstrap",),
             extra_env={
                 "CLIMATE_DOY_TABLE":    self.climate_doy_table.table_name,
                 "CLIMATE_HOURLY_TABLE": self.climate_hourly_table.table_name,
