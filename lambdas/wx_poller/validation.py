@@ -7,12 +7,12 @@ detect_stuck()      — True if sensor is frozen (N consecutive identical values
 
 # Physical valid ranges for Midtown Manhattan
 VALID_RANGES = {
-    'tempf':          (-40.0,  130.0),
-    'feelsLike':      (-60.0,  150.0),
+    'tempf':          (-40.0,  115.0),
+    'feelsLike':      (-60.0,  130.0),
     'humidity':       (  0.0,  100.0),
     'dewPoint':       (-40.0,   90.0),
-    'windspeedmph':   (  0.0,  200.0),
-    'windgustmph':    (  0.0,  250.0),
+    'windspeedmph':   (  0.0,   80.0),
+    'windgustmph':    (  0.0,  120.0),
     'winddir':        (  0.0,  360.0),
     'baromrelin':     ( 27.0,   32.0),
     'solarradiation': (  0.0, 2000.0),

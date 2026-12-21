@@ -550,7 +550,7 @@ label = "8.2°F above average for 9am in April"</code></pre>
       ))}
     </table>
     <p><strong>Missing values.</strong> A field the sensor did not report, or a signal without enough history yet (for example forecast accuracy before 5 evaluations, or network ratios with fewer than 3 nearby stations), is returned as <code>null</code> rather than left out. Range-checked readings carry <code>quality_flag</code> (<code>range_error</code> or <code>stuck</code>), and <code>data_stale</code> is true when the newest reading is more than 15 minutes old.</p>
-    <p><strong>Errors.</strong> Failures return a JSON body with an <code>error</code> string: 404 for an unknown path or a resource that does not exist yet (such as <code>/forecast</code> before the first run), 500 for a server error, and 503 from <code>/health</code> when the newest reading is more than 15 minutes old.</p>
+    <p><strong>Errors.</strong> Failures return a JSON body with an <code>error</code> string: 400 for a bad query parameter, 404 for an unknown path or a resource that does not exist yet (such as <code>/forecast</code> before the first run), 500 for a server error, and 503 from <code>/health</code> when the newest reading is more than 15 minutes old.</p>
 
 
     <h2 id="downsampling">DOWNSAMPLING FOR LONGER RANGES</h2>
@@ -566,7 +566,7 @@ label = "8.2°F above average for 9am in April"</code></pre>
     <h2 id="infrastructure">INFRASTRUCTURE</h2>
     <p>Everything runs on AWS in <code>us-east-1</code>. Estimated cost in October 2026: about $4 to $6 a month.</p>
     <ul>
-      <li><strong>DynamoDB</strong> (on-demand, 13 tables): <code>wx-readings</code> (90-day TTL), <code>wx-daily-stats</code> (baselines and std dev), <code>wx-baselines</code>, <code>wx-alerts</code>, <code>wx-forecasts</code>, <code>wx-forecast-accuracy</code>, <code>wx-uhi-seasonal</code>, <code>wx-ml-models</code>, <code>wx-daily-summaries</code>, <code>wx-station-records</code>, <code>wx-nearby-snapshots</code> (30-day TTL), <code>wx-climate-doy</code> (366 rows), <code>wx-climate-hourly</code> (8,784 rows)</li>
+      <li><strong>DynamoDB</strong> (on-demand, 13 tables): <code>wx-readings</code> (90-day TTL), <code>wx-daily-stats</code> (baselines and std dev), <code>wx-baselines</code> (unused, retained), <code>wx-alerts</code>, <code>wx-forecasts</code>, <code>wx-forecast-accuracy</code>, <code>wx-uhi-seasonal</code>, <code>wx-ml-models</code>, <code>wx-daily-summaries</code>, <code>wx-station-records</code>, <code>wx-nearby-snapshots</code> (30-day TTL), <code>wx-climate-doy</code> (366 rows), <code>wx-climate-hourly</code> (8,784 rows)</li>
       <li><strong>Lambda</strong> (Python 3.12, arm64, 11 functions): the nine in the <a href="#pipeline">schedule</a>, plus the one-time loaders <code>wx-bootstrap</code> and <code>WxClimateBootstrap</code></li>
       <li><strong>API Gateway HTTP API</strong>: routes every endpoint in the <a href="#api">API reference</a> to the API Lambda</li>
       <li><strong>CloudFront</strong>: in front of the API Gateway</li>

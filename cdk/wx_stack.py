@@ -12,6 +12,7 @@ from aws_cdk import (
     aws_certificatemanager as acm,
     aws_iam as iam,
     aws_s3 as s3,
+    aws_cloudwatch as cloudwatch,
 )
 from constructs import Construct
 
@@ -39,6 +40,8 @@ class WxStack(Stack):
             removal_policy=cdk.RemovalPolicy.RETAIN,
         )
 
+        # Retained unused table from an earlier baseline design. Live baselines
+        # live in wx-daily-stats. Kept so a deploy does not delete historical rows.
         self.baselines_table = dynamodb.Table(
             self, "WxBaselines",
             table_name="wx-baselines",
@@ -77,7 +80,6 @@ class WxStack(Stack):
             env = {
                 "READINGS_TABLE": self.readings_table.table_name,
                 "STATS_TABLE": self.stats_table.table_name,
-                "BASELINES_TABLE": self.baselines_table.table_name,
                 **(extra_env or {}),
             }
             fn = lambda_.Function(
@@ -102,23 +104,40 @@ class WxStack(Stack):
                 environment=env,
             )
             fn.add_to_role_policy(secrets_policy)
-            self.readings_table.grant_read_write_data(fn)
-            self.stats_table.grant_read_write_data(fn)
-            self.baselines_table.grant_read_write_data(fn)
             return fn
+
+        def alarm_errors(fn, alarm_id, period_minutes=15):
+            cloudwatch.Alarm(
+                self, alarm_id,
+                metric=fn.metric_errors(
+                    period=Duration.minutes(period_minutes),
+                    statistic="Sum",
+                ),
+                threshold=1,
+                evaluation_periods=1,
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+            )
 
         # --- Lambdas ---
         self.poller_fn = make_lambda("WxPoller", "wx_poller.handler", timeout=30)
+        self.readings_table.grant_read_write_data(self.poller_fn)
+        self.stats_table.grant_read_write_data(self.poller_fn)
         poller_rule = events.Rule(
             self, "WxPollerSchedule",
             schedule=events.Schedule.rate(Duration.minutes(5)),
         )
-        poller_rule.add_target(targets.LambdaFunction(self.poller_fn))
+        poller_rule.add_target(targets.LambdaFunction(self.poller_fn, retry_attempts=2))
+        alarm_errors(self.poller_fn, "WxPollerErrors", period_minutes=15)
 
-        self.api_fn = make_lambda("WxApi", "wx_api.handler", memory=256, timeout=20)
+        self.api_fn = make_lambda("WxApi", "wx_api.handler", memory=256, timeout=29)
+        self.readings_table.grant_read_data(self.api_fn)
+        self.stats_table.grant_read_data(self.api_fn)
+        alarm_errors(self.api_fn, "WxApiErrors", period_minutes=5)
 
         self.bootstrap_fn = make_lambda("WxBootstrap", "wx_bootstrap.handler",
                                          memory=256, timeout=300)
+        self.stats_table.grant_read_write_data(self.bootstrap_fn)
 
         # --- Alerts DynamoDB table ---
         self.alerts_table = dynamodb.Table(
@@ -139,6 +158,8 @@ class WxStack(Stack):
                 "ALERT_TO":     "james@jamestannahill.com",
             }
         )
+        self.readings_table.grant_read_data(self.alerter_fn)
+        self.stats_table.grant_read_data(self.alerter_fn)
         self.alerts_table.grant_read_write_data(self.alerter_fn)
         self.alerter_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["ses:SendEmail"],
@@ -148,7 +169,8 @@ class WxStack(Stack):
             self, "WxAlerterSchedule",
             schedule=events.Schedule.rate(Duration.minutes(15)),
         )
-        alerter_rule.add_target(targets.LambdaFunction(self.alerter_fn))
+        alerter_rule.add_target(targets.LambdaFunction(self.alerter_fn, retry_attempts=2))
+        alarm_errors(self.alerter_fn, "WxAlerterErrors")
 
         # --- Forecasts DynamoDB table ---
         self.forecasts_table = dynamodb.Table(
@@ -197,13 +219,15 @@ class WxStack(Stack):
                 "ACCURACY_TABLE":  self.accuracy_table.table_name,
             },
         )
+        self.readings_table.grant_read_data(self.forecaster_fn)
         self.forecasts_table.grant_read_write_data(self.forecaster_fn)
         self.accuracy_table.grant_read_write_data(self.forecaster_fn)
         forecaster_rule = events.Rule(
             self, "WxForecasterSchedule",
             schedule=events.Schedule.rate(Duration.minutes(30)),
         )
-        forecaster_rule.add_target(targets.LambdaFunction(self.forecaster_fn))
+        forecaster_rule.add_target(targets.LambdaFunction(self.forecaster_fn, retry_attempts=2))
+        alarm_errors(self.forecaster_fn, "WxForecasterErrors", period_minutes=30)
 
         # --- ML Fitter Lambda (weekly, 900s for 90-day scan + training) ---
         self.ml_fitter_fn = make_lambda(
@@ -214,13 +238,15 @@ class WxStack(Stack):
                 "NEARBY_TABLE": self.nearby_table.table_name,
             },
         )
+        self.readings_table.grant_read_data(self.ml_fitter_fn)
         self.nearby_table.grant_read_data(self.ml_fitter_fn)
         self.ml_models_table.grant_read_write_data(self.ml_fitter_fn)
         ml_fitter_rule = events.Rule(
             self, "WxMlFitterSchedule",
             schedule=events.Schedule.cron(hour="3", minute="0", week_day="SUN"),
         )
-        ml_fitter_rule.add_target(targets.LambdaFunction(self.ml_fitter_fn))
+        ml_fitter_rule.add_target(targets.LambdaFunction(self.ml_fitter_fn, retry_attempts=2))
+        alarm_errors(self.ml_fitter_fn, "WxMlFitterErrors", period_minutes=60)
 
         # --- S3 archive bucket (long-term readings beyond DynamoDB TTL) ---
         self.archive_bucket = s3.Bucket(
@@ -241,12 +267,14 @@ class WxStack(Stack):
             memory=256, timeout=300,
             extra_env={"ARCHIVE_BUCKET": self.archive_bucket.bucket_name},
         )
+        self.readings_table.grant_read_data(self.archiver_fn)
         self.archive_bucket.grant_write(self.archiver_fn)
         archiver_rule = events.Rule(
             self, "WxArchiverSchedule",
             schedule=events.Schedule.cron(hour="4", minute="30"),
         )
-        archiver_rule.add_target(targets.LambdaFunction(self.archiver_fn))
+        archiver_rule.add_target(targets.LambdaFunction(self.archiver_fn, retry_attempts=2))
+        alarm_errors(self.archiver_fn, "WxArchiverErrors", period_minutes=60)
 
         # Allow the API Lambda to read forecasts, accuracy, UHI seasonal, and ML models
         self.forecasts_table.grant_read_data(self.api_fn)
@@ -319,12 +347,14 @@ class WxStack(Stack):
             memory=256, timeout=300,
             extra_env={"SUMMARIES_TABLE": self.daily_summaries_table.table_name},
         )
+        self.readings_table.grant_read_data(self.summarizer_fn)
         self.daily_summaries_table.grant_read_write_data(self.summarizer_fn)
         summarizer_rule = events.Rule(
             self, "WxSummarizerSchedule",
             schedule=events.Schedule.cron(hour="5", minute="0"),
         )
-        summarizer_rule.add_target(targets.LambdaFunction(self.summarizer_fn))
+        summarizer_rule.add_target(targets.LambdaFunction(self.summarizer_fn, retry_attempts=2))
+        alarm_errors(self.summarizer_fn, "WxSummarizerErrors", period_minutes=60)
 
         # --- Records tracker Lambda (weekly, Sunday 02:00 UTC) ---
         self.records_fn = make_lambda(
@@ -332,12 +362,14 @@ class WxStack(Stack):
             memory=256, timeout=300,
             extra_env={"RECORDS_TABLE": self.station_records_table.table_name},
         )
+        self.readings_table.grant_read_data(self.records_fn)
         self.station_records_table.grant_read_write_data(self.records_fn)
         records_rule = events.Rule(
             self, "WxRecordsTrackerSchedule",
             schedule=events.Schedule.cron(hour="2", minute="0", week_day="SUN"),
         )
-        records_rule.add_target(targets.LambdaFunction(self.records_fn))
+        records_rule.add_target(targets.LambdaFunction(self.records_fn, retry_attempts=2))
+        alarm_errors(self.records_fn, "WxRecordsTrackerErrors", period_minutes=60)
 
         # --- Bootstrap lambda (manual trigger, 900s) ---
         self.climate_bootstrap_fn = make_lambda(
@@ -366,7 +398,9 @@ class WxStack(Stack):
             self, "WxClimateUpdaterSchedule",
             schedule=events.Schedule.cron(hour="6", minute="0"),
         )
-        updater_rule.add_target(targets.LambdaFunction(self.climate_updater_fn))
+        updater_rule.add_target(targets.LambdaFunction(self.climate_updater_fn, retry_attempts=2))
+        alarm_errors(self.climate_updater_fn, "WxClimateUpdaterErrors", period_minutes=60)
+        alarm_errors(self.climate_bootstrap_fn, "WxClimateBootstrapErrors", period_minutes=60)
 
         # Allow the API Lambda to read summaries and records
         self.daily_summaries_table.grant_read_data(self.api_fn)
@@ -400,7 +434,7 @@ class WxStack(Stack):
         http_api.add_routes(path="/alerts",             methods=[apigwv2.HttpMethod.GET], integration=lambda_integration)
         http_api.add_routes(path="/export",             methods=[apigwv2.HttpMethod.GET], integration=lambda_integration)
         http_api.add_routes(path="/openapi.json",       methods=[apigwv2.HttpMethod.GET], integration=lambda_integration)
-        # /og.png and /refresh-og routes exist in API GW (added manually) — managed outside CDK
+        # OG images are rendered by the Cloudflare Worker, not this API.
 
         # --- CloudFront in front of API Gateway ---
         api_origin = origins.HttpOrigin(
@@ -424,18 +458,57 @@ class WxStack(Stack):
             self, "WxApiCert",
             "arn:aws:acm:us-east-1:216890068001:certificate/dd33b0b7-ce5b-40d9-b4f1-ce957383ed2b",
         )
+        api_headers_policy = cloudfront.ResponseHeadersPolicy(
+            self, "WxApiResponseHeaders",
+            cors_behavior=cloudfront.ResponseHeadersCorsBehavior(
+                access_control_allow_credentials=False,
+                access_control_allow_headers=["*"],
+                access_control_allow_methods=["GET", "HEAD", "OPTIONS"],
+                access_control_allow_origins=["*"],
+                origin_override=True,
+            ),
+            security_headers_behavior=cloudfront.ResponseSecurityHeadersBehavior(
+                content_type_options=cloudfront.ResponseHeadersContentTypeOptions(override=True),
+                frame_options=cloudfront.ResponseHeadersFrameOptions(
+                    frame_option=cloudfront.HeadersFrameOption.DENY,
+                    override=True,
+                ),
+                referrer_policy=cloudfront.ResponseHeadersReferrerPolicy(
+                    referrer_policy=cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
+                    override=True,
+                ),
+                strict_transport_security=cloudfront.ResponseHeadersStrictTransportSecurity(
+                    access_control_max_age=Duration.seconds(31536000),
+                    include_subdomains=True,
+                    override=True,
+                ),
+                xss_protection=cloudfront.ResponseHeadersXSSProtection(
+                    protection=True,
+                    mode_block=True,
+                    override=True,
+                ),
+            ),
+        )
+        api_behavior = dict(
+            origin=api_origin,
+            viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+            allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
+            response_headers_policy=api_headers_policy,
+        )
         self.api_distribution = cloudfront.Distribution(
             self, "WxApiDistribution",
             domain_names=["api.wx.jamestannahill.com"],
             certificate=api_cert,
             default_behavior=cloudfront.BehaviorOptions(
-                origin=api_origin,
-                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 cache_policy=api_cache_policy,
-                allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
-                # CloudFront adds CORS (+ preflight) and security headers on every
-                # response, hits and misses alike, overriding the origin's headers.
-                response_headers_policy=cloudfront.ResponseHeadersPolicy.CORS_ALLOW_ALL_ORIGINS_WITH_PREFLIGHT_AND_SECURITY_HEADERS,
+                **api_behavior,
             ),
+            additional_behaviors={
+                # Health must not sit behind the 5-minute API cache.
+                "/health": cloudfront.BehaviorOptions(
+                    cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                    **api_behavior,
+                ),
+            },
         )
         cdk.CfnOutput(self, "ApiDistributionDomain", value=self.api_distribution.distribution_domain_name)

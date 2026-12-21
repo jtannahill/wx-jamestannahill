@@ -195,7 +195,10 @@ def _fit(labeled: list) -> tuple[list, float]:
     n_feat  = len(labeled[0][0])
     n_pos   = sum(y for _, y in labeled) or 1
     n_neg   = len(labeled) - n_pos
-    pos_w   = n_neg / n_pos   # class weight for positive examples
+    # Milder than n_neg/n_pos: full inverse-frequency weighting drove recall
+    # above 90% while precision sat near 36%. Square-root weighting keeps rain
+    # visible without flooding the dashboard with false "likely" calls.
+    pos_w   = (n_neg / n_pos) ** 0.5
     # Initialise near heuristic (+ zeros for spatial if 8 features)
     n_feat = len(labeled[0][0])
     w = [1.6, -9.0, -1.0, 0.15, -0.05] + ([0.0] * max(0, n_feat - 5))
@@ -241,26 +244,59 @@ def _log_loss(labeled, w, b):
     return total / n
 
 
-def _evaluate(labeled, w, b):
-    tp = tn = fp = fn = 0
+def _best_threshold(labeled, w, b):
+    """Pick the probability cutoff that maximises F1 on the training labels."""
+    scored = []
     for feats, y in labeled:
-        z    = sum(w[j] * feats[j] for j in range(len(w))) + b
-        pred = 1 if _sigmoid(z) >= 0.5 else 0
+        z = sum(w[j] * feats[j] for j in range(len(w))) + b
+        scored.append((_sigmoid(z), y))
+    best_t, best_f1 = 0.5, -1.0
+    for step in range(5, 96):
+        threshold = step / 100
+        metrics = _metrics_at(scored, threshold)
+        if metrics['f1'] > best_f1:
+            best_t, best_f1 = threshold, metrics['f1']
+    return best_t
+
+
+def _metrics_at(scored, threshold):
+    tp = tn = fp = fn = 0
+    for prob, y in scored:
+        pred = 1 if prob >= threshold else 0
         if   y == 1 and pred == 1: tp += 1
         elif y == 0 and pred == 0: tn += 1
         elif y == 0 and pred == 1: fp += 1
         else:                      fn += 1
-
     n         = tp + tn + fp + fn or 1
     accuracy  = (tp + tn) / n
     precision = tp / (tp + fp) if (tp + fp) else 0.0
     recall    = tp / (tp + fn) if (tp + fn) else 0.0
     f1        = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+    return {
+        'accuracy': accuracy,
+        'precision': precision,
+        'recall': recall,
+        'f1': f1,
+        'threshold': threshold,
+    }
+
+
+def _evaluate(labeled, w, b):
+    scored = []
+    for feats, y in labeled:
+        z = sum(w[j] * feats[j] for j in range(len(w))) + b
+        scored.append((_sigmoid(z), y))
+    threshold = _best_threshold(labeled, w, b)
+    metrics = _metrics_at(scored, threshold)
+    accuracy = metrics['accuracy']
+    precision = metrics['precision']
+    recall = metrics['recall']
+    f1 = metrics['f1']
 
     return {
         'accuracy': accuracy, 'precision': precision,
         'recall': recall,     'f1': f1,
-        'tp': tp, 'tn': tn, 'fp': fp, 'fn': fn,
+        'threshold': threshold,
     }
 
 

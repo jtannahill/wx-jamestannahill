@@ -29,7 +29,11 @@ def handler(event, context):
     mac     = station['mac_address']
     wu_key  = creds.get('wu_api_key', '')
 
-    raw = fetch_reading(mac, creds['api_key'], creds['application_key'])
+    try:
+        raw = fetch_reading(mac, creds['api_key'], creds['application_key'])
+    except Exception as e:
+        print(f"Ambient fetch failed for {mac}: {e}")
+        raise
     if not raw:
         print("No reading returned from Ambient API")
         return
@@ -62,7 +66,8 @@ def handler(event, context):
 
     # --- Write to DynamoDB (always store, even if flagged) ---------------------
     now = datetime.now(timezone.utc)
-    _write_reading(mac, now, cleaned, quality_flag=quality_flag, uhi_delta=uhi_delta)
+    observed_at = _reading_time(cleaned, now)
+    _write_reading(mac, observed_at, cleaned, quality_flag=quality_flag, uhi_delta=uhi_delta)
 
     # --- Fetch and store nearby WU stations (non-critical) --------------------
     if quality_flag is None and wu_key:
@@ -76,17 +81,17 @@ def handler(event, context):
 
     # --- Update rolling stats only for clean outdoor readings -----------------
     if cleaned.get('tempf') is not None and quality_flag is None:
-        month_hour = compute_month_hour(now)
+        month_hour = compute_month_hour(observed_at)
         update_rolling_stats(get_table(STATS_TABLE), mac, month_hour, cleaned)
 
         # Update UHI seasonal rolling average
         if uhi_delta is not None:
-            local_now = now.astimezone(STATION_TZ)
-            _update_uhi_seasonal(mac, str(local_now.month).zfill(2), uhi_delta)
+            local_obs = observed_at.astimezone(STATION_TZ)
+            _update_uhi_seasonal(mac, str(local_obs.month).zfill(2), uhi_delta)
 
     flag_str = f" [quality_flag={quality_flag}]" if quality_flag else ""
     uhi_str  = f" [uhi_delta={uhi_delta}]" if uhi_delta is not None else ""
-    print(f"Wrote reading for {mac} at {now.isoformat()}{flag_str}{uhi_str}")
+    print(f"Wrote reading for {mac} at {observed_at.isoformat()}{flag_str}{uhi_str}")
 
 
 AMBIENT_RETRIES = 3
@@ -94,21 +99,49 @@ AMBIENT_RETRIES = 3
 
 def fetch_reading(mac: str, api_key: str, application_key: str) -> dict | None:
     """Latest reading. Ambient allows one call a second per API key and the CWOP forwarder uses the
-    same key, so a 429 waits and tries again rather than losing the poll."""
+    same key, so a 429 waits and tries again rather than losing the poll. Transient network and 5xx
+    failures are retried the same way."""
+    last_error = None
+    resp = None
     for attempt in range(AMBIENT_RETRIES + 1):
-        resp = requests.get(
-            f"https://api.ambientweather.net/v1/devices/{mac}",
-            params={'apiKey': api_key, 'applicationKey': application_key, 'limit': 1},
-            timeout=10,
-        )
-        if resp.status_code != 429 or attempt == AMBIENT_RETRIES:
+        try:
+            resp = requests.get(
+                f"https://api.ambientweather.net/v1/devices/{mac}",
+                params={'apiKey': api_key, 'applicationKey': application_key, 'limit': 1},
+                timeout=10,
+            )
+        except requests.RequestException as e:
+            last_error = e
+            if attempt == AMBIENT_RETRIES:
+                raise RuntimeError(f"Ambient API request failed for device {mac}") from e
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        retryable = resp.status_code == 429 or resp.status_code >= 500
+        if not retryable or attempt == AMBIENT_RETRIES:
             break
         time.sleep(_retry_wait(resp, attempt))
+    if resp is None:
+        raise RuntimeError(f"Ambient API request failed for device {mac}") from last_error
     if not resp.ok:
         # Not raise_for_status: its message is the request URL, keys included, and it lands in the logs.
         raise RuntimeError(f"Ambient API HTTP {resp.status_code} for device {mac}")
     readings = resp.json()
     return readings[0] if readings else None
+
+
+def _reading_time(reading: dict, fallback: datetime) -> datetime:
+    """Prefer the station observation time. Ambient reports dateutc as epoch milliseconds."""
+    raw = reading.get('dateutc')
+    if raw is None:
+        return fallback
+    try:
+        observed = datetime.fromtimestamp(int(raw) / 1000, tz=timezone.utc)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return fallback
+    age = fallback - observed
+    if age.total_seconds() < -600 or age.total_seconds() > 24 * 3600:
+        return fallback
+    return observed
 
 
 def _retry_wait(resp, attempt: int) -> float:
