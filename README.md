@@ -51,7 +51,7 @@ Public, read-only, no authentication required.
 | `GET /current` | Latest reading with all ML signals and metadata |
 | `GET /history?hours=N` | Last N hours of readings (max 720), downsampled for longer ranges, with per-slot baselines and std dev |
 | `GET /rain-events?days=N` | Parsed rain events from the last N days (default 30) |
-| `GET /daily-summaries?days=N` | Pre-computed daily summaries from the last N days (default 30) |
+| `GET /daily-summaries?days=N` | Pre-computed daily summaries from the last N days (default 30, max 365) |
 | `GET /nearby` | Latest snapshot of nearby personal weather stations |
 | `GET /health` | Health check: data freshness and poller status |
 | `GET /forecast` | Standalone analog forecast |
@@ -61,7 +61,7 @@ Public, read-only, no authentication required.
 | `GET /export?days=N&format=csv` | Bulk export (json or csv) |
 | `GET /openapi.json` | OpenAPI 3 specification |
 
-The analog forecast, station records, and daily summary are embedded in the `GET /current` response (`forecast`, `station_records`, `daily_summary`); there are no standalone endpoints for them.
+The analog forecast, station records, and daily summary are also embedded in the `GET /current` response (`forecast`, `station_records`, `daily_summary`).
 
 ---
 
@@ -173,6 +173,8 @@ API Gateway + CloudFront → api.wx.jamestannahill.com
 | `wx-station-records` | station_id + month | Per-month extreme records with dates |
 | `wx-climate-doy` | mmdd | NOAA GHCN per-day-of-year distributions (156yr Central Park) |
 | `wx-climate-hourly` | doy + hour | ERA5 per-DOY-hour distributions (85yr reanalysis) |
+| `wx-nearby-snapshots` | station_id + snapshot_at | Nearby station snapshots, 30-day TTL |
+| `wx-baselines` | station_id + month | Unused retained table from an earlier baseline design |
 
 ---
 

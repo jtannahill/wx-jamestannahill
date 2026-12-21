@@ -23,11 +23,15 @@ _HEURISTIC_B = -2.1
 _rain_w  = None   # set on first call or cold-start load
 _rain_b  = None
 _coeff_source = 'heuristic'
+_coeff_loaded_at = 0.0
+_COEFF_TTL_SECONDS = 60 * 60
 
 
 def _load_rain_coefficients():
     """Try to load fitted coefficients from wx-ml-models. Silently falls back."""
-    global _rain_w, _rain_b, _coeff_source
+    global _rain_w, _rain_b, _coeff_source, _coeff_loaded_at
+    import time
+    _coeff_loaded_at = time.time()
     try:
         import boto3
         from decimal import Decimal
@@ -133,7 +137,8 @@ def rain_probability(reading: dict, recent_readings: list, nearby: list | None =
     nearby: optional list of nearby station dicts for spatial rain boost.
     """
     global _rain_w, _rain_b
-    if _rain_w is None:
+    import time
+    if _rain_w is None or time.time() - _coeff_loaded_at >= _COEFF_TTL_SECONDS:
         _load_rain_coefficients()
 
     humidity   = float(reading.get('humidity') or 50)

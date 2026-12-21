@@ -43,6 +43,14 @@ CORS_HEADERS = {
 
 
 def handler(event, context):
+    try:
+        return _route(event)
+    except Exception as e:
+        print(f"Unhandled API error: {e}")
+        return _resp(500, {"error": "internal error"})
+
+
+def _route(event):
     path = event.get('rawPath', '/')
     params = event.get('queryStringParameters') or {}
 
@@ -51,14 +59,14 @@ def handler(event, context):
     elif path == '/current':
         return _current()
     elif path == '/history':
-        hours = int(params.get('hours', 24))
-        return _history(min(hours, 720))
+        hours, err = _bounded_int(params, 'hours', 24, 1, 720)
+        return err or _history(hours)
     elif path == '/rain-events':
-        days = int(params.get('days', 30))
-        return _rain_events_route(min(days, 90))
+        days, err = _bounded_int(params, 'days', 30, 1, 90)
+        return err or _rain_events_route(days)
     elif path == '/daily-summaries':
-        days = int(params.get('days', 90))
-        return _daily_summaries_route(min(days, 365))
+        days, err = _bounded_int(params, 'days', 30, 1, 365)
+        return err or _daily_summaries_route(days)
     elif path == '/nearby':
         try:
             station = get_secret(STATION_SECRET)
@@ -76,13 +84,28 @@ def handler(event, context):
     elif path == '/alerts':
         return _resp(200, {'alerts': fetch_active_alerts()})
     elif path == '/export':
-        days = int(params.get('days', 7))
+        days, err = _bounded_int(params, 'days', 7, 1, 90)
+        if err:
+            return err
         fmt = (params.get('format') or 'json').lower()
-        return _export_route(min(days, 90), fmt)
+        if fmt not in ('json', 'csv'):
+            return _resp(400, {'error': 'format must be json or csv'})
+        return _export_route(days, fmt)
     elif path == '/openapi.json':
         return _openapi_route()
     else:
         return _resp(404, {"error": "Not found"})
+
+
+def _bounded_int(params, name, default, minimum, maximum):
+    raw = params.get(name, default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None, _resp(400, {'error': f'{name} must be an integer'})
+    if value < minimum:
+        return None, _resp(400, {'error': f'{name} must be >= {minimum}'})
+    return min(value, maximum), None
 
 
 def _home_temp_f(station_id: str):
@@ -442,7 +465,6 @@ def _attach_baselines(readings: list, mac: str) -> list:
     if not readings:
         return readings
 
-    import boto3 as _boto3
     BASELINE_FIELDS = ['tempf', 'humidity', 'windspeedmph', 'baromrelin']
 
     # Each reading blends its own month-hour baseline with the adjacent
@@ -461,7 +483,7 @@ def _attach_baselines(readings: list, mac: str) -> list:
         return readings
 
     # Batch-fetch baselines (DynamoDB batch_get_item, max 100 per request)
-    dynamo = _boto3.resource('dynamodb', region_name='us-east-1')
+    dynamo = get_table(STATS_TABLE).meta.client
     needed = sorted({k for own, other, _w in plans.values() for k in (own, other)})
     all_keys = [{'station_id': mac, 'month_hour': mh} for mh in needed]
     baseline_cache: dict = {}
@@ -600,7 +622,7 @@ def _rain_events_route(days: int) -> dict:
         return _resp(200, {"events": list(reversed(events)), "days": days})
     except Exception as e:
         print(f"Rain events route error: {e}")
-        return _resp(500, {"error": str(e)})
+        return _resp(500, {"error": "rain events unavailable"})
 
 
 def _daily_summaries_route(days: int) -> dict:
@@ -621,7 +643,7 @@ def _daily_summaries_route(days: int) -> dict:
         return _resp(200, {"summaries": summaries, "count": len(summaries)})
     except Exception as e:
         print(f"Daily summaries route error: {e}")
-        return _resp(500, {"error": str(e)})
+        return _resp(500, {"error": "daily summaries unavailable"})
 
 
 def _floatify(obj):
@@ -686,7 +708,8 @@ def _health():
             'models': {'rain_probability': _rain_model_metrics()},
         })
     except Exception as e:
-        return _resp(503, {'ok': False, 'error': str(e)})
+        print(f"Health check failed: {e}")
+        return _resp(503, {'ok': False, 'error': 'health unavailable'})
 
 
 def _rain_model_metrics() -> dict | None:
@@ -716,7 +739,8 @@ def _forecast_route():
             return _resp(404, {'error': 'no forecast'})
         return _resp(200, forecast)
     except Exception as e:
-        return _resp(500, {'error': str(e)})
+        print(f"Forecast route error: {e}")
+        return _resp(500, {'error': 'forecast unavailable'})
 
 
 def _records_route():
@@ -728,7 +752,8 @@ def _records_route():
             return _resp(404, {'error': 'no records'})
         return _resp(200, records)
     except Exception as e:
-        return _resp(500, {'error': str(e)})
+        print(f"Records route error: {e}")
+        return _resp(500, {'error': 'records unavailable'})
 
 
 def _climate_context_route():
@@ -768,7 +793,8 @@ def _climate_context_route():
             'verdict': climate_verdict,
         })
     except Exception as e:
-        return _resp(500, {'error': str(e)})
+        print(f"Climate context route error: {e}")
+        return _resp(500, {'error': 'climate context unavailable'})
 
 
 def _export_route(days: int, fmt: str):
@@ -793,6 +819,7 @@ def _export_route(days: int, fmt: str):
         rows = [_floatify(r) for r in items]
         fields = ['timestamp', 'tempf', 'humidity', 'windspeedmph', 'windgustmph', 'winddir',
                   'baromrelin', 'hourlyrainin', 'dailyrainin', 'uv', 'solarradiation', 'uhi_delta']
+        rows = [{k: row.get(k) for k in fields if k in row} for row in rows]
 
         if fmt == 'csv':
             import io, csv
@@ -813,7 +840,8 @@ def _export_route(days: int, fmt: str):
 
         return _resp(200, {'readings': rows, 'count': len(rows), 'days': days})
     except Exception as e:
-        return _resp(500, {'error': str(e)})
+        print(f"Export route error: {e}")
+        return _resp(500, {'error': 'export unavailable'})
 
 
 def _openapi_route():

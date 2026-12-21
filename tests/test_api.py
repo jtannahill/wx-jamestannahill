@@ -55,6 +55,7 @@ def test_history_endpoint_returns_readings_array():
         mock_table = MagicMock()
         mock_table_fn.return_value = mock_table
         mock_table.query.return_value = {'Items': [_make_reading(), _make_reading(tempf=62.0)]}
+        mock_table.meta.client.batch_get_item.return_value = {'Responses': {'wx-daily-stats': []}}
         event = {
             'rawPath': '/history',
             'requestContext': {'http': {'method': 'GET'}},
@@ -139,6 +140,17 @@ def test_health_endpoint_survives_missing_model():
         result = handler(event, {})
     assert result['statusCode'] == 200
     assert json.loads(result['body'])['models']['rain_probability'] is None
+
+def test_history_rejects_non_integer_hours():
+    from wx_api.handler import handler
+    event = {
+        'rawPath': '/history',
+        'requestContext': {'http': {'method': 'GET'}},
+        'queryStringParameters': {'hours': 'foo'},
+    }
+    result = handler(event, {})
+    assert result['statusCode'] == 400
+    assert 'integer' in json.loads(result['body'])['error']
 
 def test_unknown_route_returns_404():
     from wx_api.handler import handler

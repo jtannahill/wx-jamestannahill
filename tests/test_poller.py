@@ -2,7 +2,7 @@ import sys, os, json, time
 from unittest.mock import patch, MagicMock, call
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'lambdas'))
 
-from wx_poller.handler import fetch_reading, compute_month_hour, update_rolling_stats
+from wx_poller.handler import fetch_reading, compute_month_hour, update_rolling_stats, _reading_time
 
 def test_compute_month_hour():
     # month_hour is keyed to station local time (America/New_York):
@@ -14,6 +14,8 @@ def test_compute_month_hour():
 def test_fetch_reading_calls_ambient_api():
     with patch('wx_poller.handler.requests') as mock_requests:
         mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
         mock_resp.json.return_value = [{"tempf": 61.3, "humidity": 52}]
         mock_requests.get.return_value = mock_resp
         result = fetch_reading("AABBCC", "api_key_val", "app_key_val")
@@ -150,6 +152,25 @@ def test_fetch_reading_waits_and_retries_a_429():
     assert mock_requests.get.call_count == 3
     assert [c.args[0] for c in sleep.call_args_list] == [1.5, 2.0]
 
+
+def test_reading_time_prefers_ambient_dateutc():
+    from datetime import datetime, timezone
+    observed = datetime(2026, 4, 8, 12, 0, tzinfo=timezone.utc)
+    fallback = datetime(2026, 4, 8, 12, 5, tzinfo=timezone.utc)
+    dateutc = int(observed.timestamp() * 1000)
+    assert _reading_time({'dateutc': dateutc}, fallback) == observed
+
+def test_reading_time_falls_back_when_dateutc_missing():
+    from datetime import datetime, timezone
+    fallback = datetime(2026, 4, 8, 12, 5, tzinfo=timezone.utc)
+    assert _reading_time({}, fallback) is fallback
+
+def test_fetch_reading_retries_a_transient_500():
+    with patch('wx_poller.handler.requests') as mock_requests, patch('wx_poller.handler.time.sleep'):
+        mock_requests.get.side_effect = [_resp(500), _resp(200, [{"tempf": 50.0}])]
+        result = fetch_reading("AABBCC", "secret-api-key", "secret-app-key")
+    assert result == {"tempf": 50.0}
+    assert mock_requests.get.call_count == 2
 
 def test_fetch_reading_error_never_names_the_keys():
     with patch('wx_poller.handler.requests') as mock_requests, patch('wx_poller.handler.time.sleep'):

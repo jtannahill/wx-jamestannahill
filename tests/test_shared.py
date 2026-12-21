@@ -10,6 +10,8 @@ def test_get_secret_parses_json():
     mock_client.get_secret_value.return_value = {
         'SecretString': '{"api_key": "abc123", "application_key": "def456"}'
     }
+    import shared.secrets as secrets_mod
+    secrets_mod._cache.clear()
     with patch('shared.secrets.boto3') as mock_boto3:
         mock_boto3.client.return_value = mock_client
         result = get_secret('ambient-weather/api-keys')
